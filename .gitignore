@@ -1,0 +1,14 @@
+*.exe
+*.dll
+!/WDWebP.dll
+*.pdb
+*.obj
+*.lib
+*.exp
+*.zip
+*.user
+*.config
+.vs/
+.work/
+bin/
+obj/
