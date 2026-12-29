@@ -19,6 +19,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("WD Image Viewer")]
 [assembly: AssemblyProduct("WD Image Viewer")]
 [assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0")]
 
 internal static class Program
 {
@@ -47,26 +49,32 @@ internal sealed class ViewerWindow : Window
     private readonly TextBlock fileName = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock status = new TextBlock { TextWrapping = TextWrapping.Wrap, MaxWidth = 540 };
     private readonly Border message;
+    private readonly Button revealButton;
+    private readonly Button deleteButton;
     private readonly Button slideshowButton;
     private readonly Slider slideshowInterval;
     private readonly CheckBox slideshowRepeat;
-    private readonly CheckBox slideshowShuffle;
-    private readonly ShuffleOrder shuffle = new ShuffleOrder();
+    private readonly CheckBox shuffleImages;
+    private readonly ComboBox sortBy;
+    private readonly ComboBox sortDirection;
+    private readonly Random random = new Random();
     private readonly DispatcherTimer slideshowTimer = new DispatcherTimer();
     private readonly SlideshowSettings slideshowSettings = new SlideshowSettings();
     private readonly int initialInterval;
     private readonly bool initialRepeat;
     private readonly bool initialShuffle;
+    private readonly ImageSort initialSort;
+    private readonly bool initialDescending;
     private readonly SemaphoreSlim decoder = new SemaphoreSlim(1);
     private readonly string initialPath;
     private readonly IntPtr launchMonitor = NativeMethods.MonitorFromWindow(NativeMethods.GetForegroundWindow(), 2);
 
     private CancellationTokenSource imageLoad;
     private CancellationTokenSource browsing;
-    private Task<List<string>> folderListing;
+    private ImageSequence sequence;
     private string currentPath;
-    private int currentIndex;
     private bool lookingUpFolder;
+    private bool deleting;
     private int pendingNavigation;
     private int wheelRemainder;
     private bool slideshowPlaying;
@@ -114,15 +122,22 @@ internal sealed class ViewerWindow : Window
         AddButton(menu, "→", "Следующее изображение (→)", async () => await NavigateAsync(1));
         AddButton(menu, "←", "Предыдущее изображение (←)", async () => await NavigateAsync(-1));
         AddButton(menu, "…", "Открыть файл (Ctrl+O)", OpenFile);
+        revealButton = AddButton(menu, "В Проводнике", "Показать файл в Проводнике", RevealCurrentImage, 116, 14);
+        deleteButton = AddButton(menu, "Удалить", "Переместить изображение в Корзину", async () => await DeleteCurrentImageAsync(), 76, 14);
+        UpdateFileActions();
 
         int interval = 5;
         bool repeat = false;
         bool shuffleEnabled = false;
+        var imageSort = ImageSort.Name;
+        bool descending = false;
         try
         {
             interval = slideshowSettings.IntervalSeconds;
             repeat = slideshowSettings.Repeat;
             shuffleEnabled = slideshowSettings.Shuffle;
+            imageSort = slideshowSettings.SortBy;
+            descending = slideshowSettings.Descending;
         }
         catch (ConfigurationErrorsException) { }
 
@@ -153,16 +168,15 @@ internal sealed class ViewerWindow : Window
         initialInterval = (int)slideshowInterval.Value;
         initialRepeat = repeat;
         initialShuffle = shuffleEnabled;
-        slideshowShuffle = new CheckBox
+        shuffleImages = new CheckBox
         {
             Content = "Перемешать",
             IsChecked = shuffleEnabled,
             Margin = new Thickness(6, 0, 8, 0),
             Foreground = Brushes.White,
             VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = "Показывать изображения в случайном порядке без повторов внутри цикла"
+            ToolTip = "Случайный порядок при перелистывании и в слайдшоу"
         };
-        slideshowShuffle.Click += (sender, args) => shuffle.Reset();
 
         var intervalLabel = new TextBlock
         {
@@ -180,7 +194,6 @@ internal sealed class ViewerWindow : Window
         slideshowOptions.Children.Add(slideshowInterval);
         slideshowOptions.Children.Add(intervalLabel);
         slideshowOptions.Children.Add(slideshowRepeat);
-        slideshowOptions.Children.Add(slideshowShuffle);
         DockPanel.SetDock(slideshowOptions, Dock.Right);
         menu.Children.Add(slideshowOptions);
         slideshowButton = AddButton(menu, "Слайдшоу", "Запустить слайдшоу", () =>
@@ -188,6 +201,18 @@ internal sealed class ViewerWindow : Window
             if (currentPath != null)
                 SetSlideshowPlaying(!slideshowPlaying);
         }, 104, 14);
+
+        initialSort = Enum.IsDefined(typeof(ImageSort), imageSort) ? imageSort : ImageSort.Name;
+        initialDescending = descending;
+        DockPanel.SetDock(shuffleImages, Dock.Right);
+        menu.Children.Add(shuffleImages);
+        sortDirection = AddChoice(menu, "Направление сортировки", 128, descending ? 1 : 0,
+            "↑ Возрастание", "↓ Убывание");
+        sortBy = AddChoice(menu, "Сортировка", 154, (int)initialSort,
+            "По имени", "По дате изменения", "По размеру файла", "По формату");
+        sortBy.SelectionChanged += (sender, args) => SortChanged();
+        sortDirection.SelectionChanged += (sender, args) => SortChanged();
+        shuffleImages.Click += (sender, args) => RestartNavigationOrder();
 
         slideshowTimer.Tick += async (sender, args) =>
         {
@@ -220,15 +245,19 @@ internal sealed class ViewerWindow : Window
                 Child = menu
             }
         };
-        toolbar.SizeChanged += (sender, args) => menu.Width = Math.Max(900, toolbar.ActualWidth - 10);
+        toolbar.SizeChanged += (sender, args) => menu.Width = Math.Max(1270, toolbar.ActualWidth - 10);
         var toolbarZone = new Border
         {
             Background = Brushes.Transparent,
             VerticalAlignment = VerticalAlignment.Top,
             Child = toolbar
         };
-        toolbarZone.MouseEnter += (sender, args) => toolbar.Visibility = Visibility.Visible;
-        toolbarZone.MouseLeave += (sender, args) => toolbar.Visibility = Visibility.Hidden;
+        Action updateToolbar = () => toolbar.Visibility = toolbarZone.IsMouseOver ||
+            sortBy.IsDropDownOpen || sortDirection.IsDropDownOpen ? Visibility.Visible : Visibility.Hidden;
+        toolbarZone.MouseEnter += (sender, args) => updateToolbar();
+        toolbarZone.MouseLeave += (sender, args) => updateToolbar();
+        sortBy.DropDownClosed += (sender, args) => updateToolbar();
+        sortDirection.DropDownClosed += (sender, args) => updateToolbar();
         layout.Children.Add(toolbarZone);
         Content = layout;
 
@@ -246,8 +275,26 @@ internal sealed class ViewerWindow : Window
                 browsing.Cancel();
             if (imageLoad != null)
                 imageLoad.Cancel();
-            SaveSlideshowSettings();
+            SaveSettings();
         };
+    }
+
+    private static ComboBox AddChoice(DockPanel menu, string label, double width, int selected, params string[] choices)
+    {
+        var choice = new ComboBox
+        {
+            ItemsSource = choices,
+            SelectedIndex = selected,
+            Width = width,
+            Height = 28,
+            Margin = new Thickness(3, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = label
+        };
+        AutomationProperties.SetName(choice, label);
+        DockPanel.SetDock(choice, Dock.Right);
+        menu.Children.Add(choice);
+        return choice;
     }
 
     private static Button AddButton(DockPanel menu, string content, string label, Action action, double width = 40, double fontSize = 19)
@@ -282,6 +329,13 @@ internal sealed class ViewerWindow : Window
 
     private async void OnKeyDown(object sender, KeyEventArgs args)
     {
+        if (deleting)
+        {
+            args.Handled = true;
+            return;
+        }
+        if (sortBy.IsDropDownOpen || sortDirection.IsDropDownOpen)
+            return;
         if (args.Key == Key.O && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
         {
             args.Handled = true;
@@ -303,7 +357,11 @@ internal sealed class ViewerWindow : Window
 
     private async void OnMouseWheel(object sender, MouseWheelEventArgs args)
     {
+        if (sortBy.IsDropDownOpen || sortDirection.IsDropDownOpen)
+            return;
         args.Handled = true;
+        if (deleting)
+            return;
         if (args.RightButton == MouseButtonState.Pressed)
         {
             wheelRemainder = 0;
@@ -315,6 +373,84 @@ internal sealed class ViewerWindow : Window
         wheelRemainder %= WheelStep;
         if (steps != 0)
             await NavigateAsync(-steps);
+    }
+
+    private void UpdateFileActions()
+    {
+        revealButton.IsEnabled = currentPath != null && !deleting;
+        deleteButton.IsEnabled = revealButton.IsEnabled && imageLoad == null && !lookingUpFolder;
+    }
+
+    private void RevealCurrentImage()
+    {
+        if (currentPath == null)
+            return;
+        try
+        {
+            ShellFiles.Reveal(currentPath);
+        }
+        catch (Exception error)
+        {
+            if (!ImageFiles.IsReadError(error) && !(error is System.ComponentModel.Win32Exception))
+                throw;
+            SetMessage("Не удалось показать файл в Проводнике.\n" + error.Message);
+        }
+    }
+
+    private async Task DeleteCurrentImageAsync()
+    {
+        if (!deleteButton.IsEnabled)
+            return;
+
+        string path = currentPath;
+        deleting = true;
+        slideshowTimer.Stop();
+        UpdateFileActions();
+        var layout = (UIElement)Content;
+        try
+        {
+            var answer = MessageBox.Show(this, "Переместить «" + Path.GetFileName(path) + "» в Корзину?",
+                "Удалить изображение", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
+            if (answer != MessageBoxResult.Yes)
+                return;
+
+            layout.IsEnabled = false;
+            if (!await EnsureSequenceAsync())
+                return;
+
+            ShellFiles.Recycle(path, new WindowInteropHelper(this).Handle);
+            string next = sequence.RemoveCurrent();
+            if (next != null)
+            {
+                await DisplayAsync(next);
+            }
+            else
+            {
+                SetSlideshowPlaying(false);
+                ResetNavigation();
+                gifTimer.Stop();
+                animation = null;
+                currentPath = null;
+                fileName.Text = "";
+                picture.Clear();
+                UpdateResolution();
+                Title = "WD Image Viewer";
+                SetMessage("В папке больше нет изображений. Нажмите Ctrl+O, чтобы открыть файл.");
+            }
+        }
+        catch (Exception error)
+        {
+            if (!ImageFiles.IsReadError(error))
+                throw;
+            SetMessage("Не удалось переместить файл в Корзину.\n" + error.Message);
+        }
+        finally
+        {
+            layout.IsEnabled = true;
+            deleting = false;
+            UpdateFileActions();
+            ScheduleNextSlide();
+        }
     }
 
     private void OpenFile()
@@ -345,18 +481,35 @@ internal sealed class ViewerWindow : Window
             return;
         }
 
+        ResetNavigation();
+        await DisplayAsync(path);
+    }
+
+    private void ResetNavigation()
+    {
         if (browsing != null)
         {
             browsing.Cancel();
             browsing.Dispose();
         }
         browsing = new CancellationTokenSource();
-        folderListing = null;
+        sequence = null;
         lookingUpFolder = false;
         pendingNavigation = 0;
         wheelRemainder = 0;
-        currentIndex = -1;
-        await DisplayAsync(path);
+        UpdateFileActions();
+    }
+
+    private void SortChanged()
+    {
+        if (shuffleImages.IsChecked != true)
+            RestartNavigationOrder();
+    }
+
+    private void RestartNavigationOrder()
+    {
+        ResetNavigation();
+        ScheduleNextSlide();
     }
 
     private async Task DisplayAsync(string path, bool fullSize = false)
@@ -376,6 +529,7 @@ internal sealed class ViewerWindow : Window
             fileName.Text = Path.GetFileName(path);
             Title = fileName.Text + " — WD Image Viewer";
         }
+        UpdateFileActions();
         SetMessage(fullSize ? null : "Загрузка изображения…");
 
         try
@@ -424,6 +578,7 @@ internal sealed class ViewerWindow : Window
             if (imageLoad == request)
             {
                 imageLoad = null;
+                UpdateFileActions();
                 ScheduleNextSlide();
             }
             request.Dispose();
@@ -464,80 +619,77 @@ internal sealed class ViewerWindow : Window
 
     private async Task NavigateAsync(int steps, int? slideshowRequest = null)
     {
-        if (currentPath == null)
+        if (currentPath == null || deleting)
             return;
         slideshowTimer.Stop();
         pendingNavigation += steps;
         if (lookingUpFolder)
             return;
 
-        if (folderListing == null)
-        {
-            lookingUpFolder = true;
-            var token = browsing.Token;
-            var start = currentPath;
-            folderListing = Task.Run(() => ImageFiles.ListFolder(start, token), token);
-            try
-            {
-                var files = await folderListing;
-                token.ThrowIfCancellationRequested();
-                currentIndex = files.FindIndex(path => String.Equals(path, start, StringComparison.Ordinal));
-            }
-            catch (OperationCanceledException) { return; }
-            catch (Exception error)
-            {
-                if (!ImageFiles.IsReadError(error))
-                    throw;
-                if (!token.IsCancellationRequested)
-                {
-                    folderListing = null;
-                    pendingNavigation = 0;
-                    SetSlideshowPlaying(false);
-                    SetMessage("Не удалось прочитать папку.\n" + error.Message);
-                }
-                return;
-            }
-            finally
-            {
-                if (!token.IsCancellationRequested)
-                    lookingUpFolder = false;
-            }
-        }
+        if (!await EnsureSequenceAsync())
+            return;
 
-        var ready = await folderListing;
         steps = pendingNavigation;
         pendingNavigation = 0;
-        int next = Math.Max(0, Math.Min(currentIndex + steps, ready.Count - 1));
-        if (steps == 0 && slideshowPlaying && slideshowRequest == slideshowRun)
+        bool automatic = steps == 0 && slideshowPlaying && slideshowRequest == slideshowRun;
+        string next = sequence.Move(automatic ? 1 : steps, automatic && slideshowRepeat.IsChecked == true);
+        if (next == null)
         {
-            if (slideshowShuffle.IsChecked == true)
-            {
-                next = shuffle.Next(ready.Count, currentIndex, slideshowRepeat.IsChecked == true);
-                if (next == currentIndex)
-                    SetSlideshowPlaying(false);
-            }
-            else if (currentIndex + 1 < ready.Count)
-                next = currentIndex + 1;
-            else if (ready.Count > 1 && slideshowRepeat.IsChecked == true)
-                next = 0;
-            else
+            if (automatic)
                 SetSlideshowPlaying(false);
-        }
-        if (next == currentIndex)
-        {
-            ScheduleNextSlide();
+            else
+                ScheduleNextSlide();
             return;
         }
 
-        if (steps != 0) shuffle.Reset();
-        currentIndex = next;
-        await DisplayAsync(ready[next]);
+        await DisplayAsync(next);
+    }
+
+    private async Task<bool> EnsureSequenceAsync()
+    {
+        if (sequence != null)
+            return true;
+
+        lookingUpFolder = true;
+        UpdateFileActions();
+        var token = browsing.Token;
+        var start = currentPath;
+        bool shuffle = shuffleImages.IsChecked == true;
+        ImageSort? sort = shuffle ? (ImageSort?)null : (ImageSort)sortBy.SelectedIndex;
+        bool descending = sortDirection.SelectedIndex == 1;
+        try
+        {
+            var files = await Task.Run(() => ImageFiles.ListFolder(start, sort, descending, token), token);
+            token.ThrowIfCancellationRequested();
+            sequence = new ImageSequence(files, start, shuffle ? random : null);
+            return true;
+        }
+        catch (OperationCanceledException) { return false; }
+        catch (Exception error)
+        {
+            if (!ImageFiles.IsReadError(error))
+                throw;
+            if (!token.IsCancellationRequested)
+            {
+                pendingNavigation = 0;
+                SetSlideshowPlaying(false);
+                SetMessage("Не удалось прочитать папку.\n" + error.Message);
+            }
+            return false;
+        }
+        finally
+        {
+            if (!token.IsCancellationRequested)
+            {
+                lookingUpFolder = false;
+                UpdateFileActions();
+            }
+        }
     }
 
     private void SetSlideshowPlaying(bool playing)
     {
         slideshowPlaying = playing;
-        shuffle.Reset();
         if (playing)
             slideshowRun++;
         slideshowButton.Content = playing ? "Остановить" : "Слайдшоу";
@@ -550,19 +702,22 @@ internal sealed class ViewerWindow : Window
     private void ScheduleNextSlide()
     {
         slideshowTimer.Stop();
-        if (slideshowPlaying && imageLoad == null && !lookingUpFolder)
+        if (slideshowPlaying && !deleting && imageLoad == null && !lookingUpFolder)
         {
             slideshowTimer.Interval = TimeSpan.FromSeconds(slideshowInterval.Value);
             slideshowTimer.Start();
         }
     }
 
-    private void SaveSlideshowSettings()
+    private void SaveSettings()
     {
         int interval = (int)slideshowInterval.Value;
         bool repeat = slideshowRepeat.IsChecked == true;
-        bool shuffleEnabled = slideshowShuffle.IsChecked == true;
-        if (interval == initialInterval && repeat == initialRepeat && shuffleEnabled == initialShuffle)
+        bool shuffleEnabled = shuffleImages.IsChecked == true;
+        var sort = (ImageSort)sortBy.SelectedIndex;
+        bool descending = sortDirection.SelectedIndex == 1;
+        if (interval == initialInterval && repeat == initialRepeat && shuffleEnabled == initialShuffle &&
+            sort == initialSort && descending == initialDescending)
             return;
 
         try
@@ -574,6 +729,10 @@ internal sealed class ViewerWindow : Window
                 slideshowSettings.Repeat = repeat;
             if (shuffleEnabled != initialShuffle)
                 slideshowSettings.Shuffle = shuffleEnabled;
+            if (sort != initialSort)
+                slideshowSettings.SortBy = sort;
+            if (descending != initialDescending)
+                slideshowSettings.Descending = descending;
             slideshowSettings.Save();
         }
         catch (ConfigurationErrorsException) { }
@@ -586,43 +745,72 @@ internal sealed class ViewerWindow : Window
     }
 }
 
-internal sealed class ShuffleOrder
+internal sealed class ImageSequence
 {
-    private readonly Random random = new Random();
-    private List<int> remaining;
+    private readonly List<string> files;
+    private int index;
 
-    public void Reset() { remaining = null; }
-
-    public int Next(int count, int current, bool repeat)
+    public ImageSequence(List<string> files, string current, Random random)
     {
-        if (count < 2) return current;
-        if (remaining == null || remaining.Count == 0)
-        {
-            bool firstCycle = remaining == null;
-            if (!firstCycle && !repeat) return current;
-            remaining = new List<int>(count);
-            for (int i = 0; i < count; ++i)
-                if (i != current) remaining.Add(i);
-            int first = TakeRandom();
-            if (!firstCycle) remaining.Add(current);
-            return first;
-        }
-        return TakeRandom();
+        this.files = files;
+        index = files.IndexOf(current);
+        if (index < 0)
+            index = files.FindIndex(path => String.Equals(path, current, StringComparison.OrdinalIgnoreCase));
+        if (random == null)
+            return;
+
+        // Keep the open image first, then shuffle the remaining images for both navigation modes.
+        Swap(0, index);
+        index = 0;
+        for (int i = files.Count - 1; i > 1; i--)
+            Swap(i, random.Next(1, i + 1));
     }
 
-    private int TakeRandom()
+    public string Move(int steps, bool repeat)
     {
-        int index = random.Next(remaining.Count);
-        int last = remaining.Count - 1;
-        int result = remaining[index];
-        remaining[index] = remaining[last];
-        remaining.RemoveAt(last);
-        return result;
+        long target = (long)index + steps;
+        int next = repeat && target >= files.Count ? 0 : (int)Math.Max(0, Math.Min(target, files.Count - 1));
+        if (next == index)
+            return null;
+        index = next;
+        return files[index];
+    }
+
+    public string RemoveCurrent()
+    {
+        files.RemoveAt(index);
+        if (files.Count == 0)
+            return null;
+        index = Math.Min(index, files.Count - 1);
+        return files[index];
+    }
+
+    private void Swap(int first, int second)
+    {
+        string path = files[first];
+        files[first] = files[second];
+        files[second] = path;
     }
 }
 
+internal enum ImageSort { Name, Modified, Size, Format }
+
 internal sealed class SlideshowSettings : ApplicationSettingsBase
 {
+    [UserScopedSetting, DefaultSettingValue("Name")]
+    public ImageSort SortBy
+    {
+        get { return (ImageSort)this["SortBy"]; }
+        set { this["SortBy"] = value; }
+    }
+
+    [UserScopedSetting, DefaultSettingValue("False")]
+    public bool Descending
+    {
+        get { return (bool)this["Descending"]; }
+        set { this["Descending"] = value; }
+    }
+
     [UserScopedSetting, DefaultSettingValue("False")]
     public bool Shuffle
     {
@@ -651,24 +839,75 @@ internal static class ImageFiles
     private static readonly HashSet<string> Supported = new HashSet<string>(Extensions, StringComparer.OrdinalIgnoreCase);
     public static readonly string Filter = "*" + String.Join(";*", Extensions);
 
-    public static List<string> ListFolder(string currentPath, CancellationToken token)
+    public static List<string> ListFolder(string currentPath, ImageSort? sort, bool descending, CancellationToken token)
     {
-        var files = new List<string>();
-        foreach (var path in Directory.EnumerateFiles(Path.GetDirectoryName(currentPath)))
+        var files = new List<FolderImage>();
+        bool containsCurrent = false;
+        var folder = new DirectoryInfo(Path.GetDirectoryName(currentPath));
+        foreach (var file in folder.EnumerateFiles())
         {
             token.ThrowIfCancellationRequested();
-            if (Supported.Contains(Path.GetExtension(path)) && !String.Equals(path, currentPath, StringComparison.Ordinal))
-                files.Add(path);
+            if (!Supported.Contains(file.Extension))
+                continue;
+            files.Add(new FolderImage(file, sort));
+            containsCurrent |= String.Equals(file.FullName, currentPath, StringComparison.OrdinalIgnoreCase);
         }
 
-        files.Add(currentPath);
-        files.Sort((left, right) =>
-        {
-            int order = NativeMethods.StrCmpLogicalW(left, right);
-            return order == 0 ? StringComparer.Ordinal.Compare(left, right) : order;
-        });
+        if (!containsCurrent)
+            files.Add(new FolderImage(new FileInfo(currentPath), sort, checkExists: true));
+
+        if (sort.HasValue)
+            files.Sort((left, right) => Compare(left, right, sort.Value, descending));
         token.ThrowIfCancellationRequested();
-        return files;
+        return files.ConvertAll(file => file.Path);
+    }
+
+    private static int Compare(FolderImage left, FolderImage right, ImageSort sort, bool descending)
+    {
+        int order = 0;
+        switch (sort)
+        {
+            case ImageSort.Modified:
+            case ImageSort.Size:
+                order = left.Value.CompareTo(right.Value);
+                break;
+            case ImageSort.Format:
+                order = StringComparer.OrdinalIgnoreCase.Compare(left.Format, right.Format);
+                break;
+        }
+        if (order != 0)
+            return descending ? -Math.Sign(order) : order;
+
+        order = NativeMethods.StrCmpLogicalW(left.Name, right.Name);
+        if (order == 0)
+            order = StringComparer.Ordinal.Compare(left.Name, right.Name);
+        return sort == ImageSort.Name && descending ? -Math.Sign(order) : order;
+    }
+
+    private struct FolderImage
+    {
+        public readonly string Path, Name, Format;
+        public readonly long Value;
+
+        public FolderImage(FileInfo file, ImageSort? sort, bool checkExists = false)
+        {
+            Path = file.FullName;
+            Name = file.Name;
+            Format = null;
+            Value = 0;
+            if (sort == ImageSort.Format)
+            {
+                Format = file.Extension.ToLowerInvariant();
+                if (Format == ".jpg" || Format == ".jpe")
+                    Format = ".jpeg";
+                else if (Format == ".tif")
+                    Format = ".tiff";
+            }
+            else if (sort == ImageSort.Modified)
+                Value = file.LastWriteTimeUtc.Ticks;
+            else if (sort == ImageSort.Size && (!checkExists || file.Exists))
+                Value = file.Length;
+        }
     }
 
     public static DecodedImage Decode(string path, int viewportWidth, int viewportHeight)

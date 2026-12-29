@@ -87,6 +87,7 @@ class Test {
             Run(3840,2160,1920,1080);
             Run(4000,1000,1920,1080);
             Run(800,600,1920,1080);
+            NavigationChecks.Run();
             return 0;
         }catch(Exception e){Console.WriteLine(e);return 1;}
     }
